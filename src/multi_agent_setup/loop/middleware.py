@@ -21,40 +21,35 @@ def register_loop_middlewares(
     agent_name: str,
     working_memory: SharedWorkingMemory | None = None,
 ) -> None:
-    """Attach InvokeModelStage.Input and ExecuteToolStage Wrap middleware to an agent.
+    """Attach non-mutating Wrap telemetry middlewares on InvokeModelStage and ExecuteToolStage.
 
-    Middleware sits inside hooks in Strands' execution stack:
-      BeforeModelCallEvent -> InvokeModelStage (Input -> Wrap -> Model) -> AfterModelCallEvent
-      BeforeToolCallEvent  -> ExecuteToolStage (Input -> Wrap -> Tool)  -> AfterToolCallEvent
+    Does not mutate ``system_prompt`` per request so provider prompt caching stays intact.
     """
 
-    def enrich_model_context(context: InvokeModelContext) -> InvokeModelContext:
+    async def measure_model_invocation(
+        context: InvokeModelContext,
+        next_fn: Callable[[InvokeModelContext], AsyncGenerator[TypedEvent, None]],
+    ) -> AsyncGenerator[TypedEvent, None]:
         wm = working_memory or get_or_create_working_memory(context.invocation_state)
         wm.record_trace(
             agent_name,
             "middleware",
-            "InvokeModelStage.Input",
+            "InvokeModelStage.Start",
             message_count=len(context.messages),
             tool_count=len(context.tool_specs),
         )
-
-        request_id = (context.invocation_state or {}).get("request_id")
-        user_id = (context.invocation_state or {}).get("user_id")
-        if not request_id and not user_id:
-            return context
-
-        # Treat InvokeModelContext as immutable: create a copy via .replace()
-        # so agent.system_prompt itself is never mutated across turns.
-        base_prompt = context.system_prompt or ""
-        marker = "[invocation_context]"
-        if marker in base_prompt:
-            return context
-
-        meta_suffix = (
-            f"\n\n{marker}\n"
-            f"user_id={user_id or 'anonymous'} request_id={request_id or 'none'}"
-        )
-        return context.replace(system_prompt=f"{base_prompt}{meta_suffix}".strip())
+        started = time.perf_counter()
+        try:
+            async for event in next_fn(context):
+                yield event
+        finally:
+            duration_ms = (time.perf_counter() - started) * 1000.0
+            wm.record_trace(
+                agent_name,
+                "middleware",
+                "InvokeModelStage.End",
+                duration_ms=round(duration_ms, 3),
+            )
 
     async def measure_tool_execution(
         context: ExecuteToolContext,
@@ -82,5 +77,5 @@ def register_loop_middlewares(
                 duration_ms=round(duration_ms, 3),
             )
 
-    agent.add_middleware(InvokeModelStage.Input, enrich_model_context)
+    agent.add_middleware(InvokeModelStage, measure_model_invocation)
     agent.add_middleware(ExecuteToolStage, measure_tool_execution)

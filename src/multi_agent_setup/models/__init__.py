@@ -1,6 +1,5 @@
-"""Cloud-agnostic model provider factory and deterministic scripted model."""
+"""Cloud-agnostic model provider factory."""
 
 from multi_agent_setup.models.factory import ModelProviderFactory
-from multi_agent_setup.models.scripted import ScriptedLoopModel
 
-__all__ = ["ModelProviderFactory", "ScriptedLoopModel"]
+__all__ = ["ModelProviderFactory"]

@@ -63,7 +63,9 @@ def create_app(
         return {
             "status": "ok",
             "model_provider": active_factory.settings.model_provider,
+            "decision_provider": active_factory.settings.decision_provider,
             "storage_backend": active_factory.settings.storage_backend,
+            "memory_backend": active_factory.settings.memory_backend,
             "rag_mode": active_factory.settings.rag_mode,
         }
 

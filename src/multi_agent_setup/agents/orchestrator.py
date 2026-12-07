@@ -8,12 +8,19 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from strands import Agent
+from strands.decisions import DecisionModel
+from strands.plugins import Plugin
 from strands.storage import Storage
+from strands.tools.mcp import MCPClient
 from strands.types.agent import Limits
 
 from multi_agent_setup.agents.registry import SubagentBuildContext, SubagentRegistry
 from multi_agent_setup.agents.specialists import create_default_registry
 from multi_agent_setup.config import Settings
+from multi_agent_setup.decisions.factory import (
+    create_decision_loop_plugin,
+    create_decision_model,
+)
 from multi_agent_setup.loop.hooks import AgentLoopTracerPlugin, ToolQuotaHook
 from multi_agent_setup.loop.middleware import register_loop_middlewares
 from multi_agent_setup.loop.working_memory import (
@@ -23,15 +30,13 @@ from multi_agent_setup.loop.working_memory import (
     read_working_memory,
     write_working_memory,
 )
-from multi_agent_setup.models.factory import ModelProviderFactory
-from multi_agent_setup.persistence.domain_db import DomainRepository
-from multi_agent_setup.persistence.factory import (
-    create_domain_repository,
-    create_session_manager,
-    create_storage,
+from multi_agent_setup.memory.factory import (
+    create_knowledge_memory_manager,
+    create_user_memory_manager,
 )
-from multi_agent_setup.rag.store import ScopedUserMemoryStore, VectorKnowledgeStore
-from multi_agent_setup.rag.wiring import build_memory_manager
+from multi_agent_setup.models.factory import ModelProviderFactory
+from multi_agent_setup.storage.factory import create_session_manager, create_storage
+from multi_agent_setup.tools.mcp import create_http_mcp_client
 
 
 @dataclass(slots=True)
@@ -50,9 +55,9 @@ class InvocationOutput:
 class AgentSystemFactory:
     """Thread-safe, request-scoped orchestrator factory designed for high concurrency.
 
-    Stateless / pooled singletons (ModelProviderFactory, Storage, DomainRepository,
-    VectorKnowledgeStore, SubagentRegistry) live once per process, while each request builds
-    an isolated Strands Agent tree so concurrent users never collide or mutate shared state.
+    Stateless / pooled singletons (ModelProviderFactory, DecisionModel, Storage, MCPClients,
+    SubagentRegistry) live once per process, while each request constructs an isolated Strands
+    Agent tree so concurrent users never collide or mutate shared state.
     """
 
     def __init__(
@@ -60,19 +65,27 @@ class AgentSystemFactory:
         settings: Settings | None = None,
         *,
         storage: Storage[Any, Any] | None = None,
-        domain_repo: DomainRepository | None = None,
-        knowledge_store: VectorKnowledgeStore | None = None,
         registry: SubagentRegistry | None = None,
         model_factory: ModelProviderFactory | None = None,
+        decision_model: DecisionModel | None = None,
+        mcp_clients: list[MCPClient] | None = None,
     ) -> None:
         self.settings = settings or Settings()
         self.storage = storage or create_storage(self.settings)
-        self.domain_repo = domain_repo or create_domain_repository(self.settings)
-        self.knowledge_store = knowledge_store or VectorKnowledgeStore(seed=True)
         self.registry = registry or create_default_registry(
             enabled_names=self.settings.enabled_subagents
         )
         self.model_factory = model_factory or ModelProviderFactory(self.settings)
+        self.decision_model: DecisionModel | None = (
+            decision_model
+            if decision_model is not None
+            else create_decision_model(self.settings, self.model_factory)
+        )
+        self.mcp_clients = (
+            mcp_clients
+            if mcp_clients is not None
+            else [create_http_mcp_client(url) for url in self.settings.mcp_server_urls]
+        )
 
     def build_orchestrator(
         self,
@@ -83,17 +96,19 @@ class AgentSystemFactory:
     ) -> Agent:
         """Assemble a fresh Main Orchestrator Agent + active specialist tools for one request."""
         wm = working_memory or SharedWorkingMemory()
-        user_memory_store = ScopedUserMemoryStore(user_id=user_id, storage=self.storage)
+        knowledge_memory_manager = create_knowledge_memory_manager(self.settings, self.storage)
+        user_memory_manager = create_user_memory_manager(self.settings, self.storage, user_id)
 
         ctx = SubagentBuildContext(
             settings=self.settings,
             model_factory=self.model_factory,
-            domain_repo=self.domain_repo,
-            knowledge_store=self.knowledge_store,
-            user_memory_store=user_memory_store,
+            storage=self.storage,
+            knowledge_memory_manager=knowledge_memory_manager,
+            mcp_clients=list(self.mcp_clients),
             user_id=user_id,
             session_id=session_id,
             working_memory=wm,
+            decision_model=self.decision_model,
         )
 
         active_specs = self.registry.list_specs()
@@ -103,33 +118,40 @@ class AgentSystemFactory:
         )
         system_prompt = (
             "You are the Main Orchestrator coordinating specialized subagents.\n"
-            "Delegate domain tasks to the appropriate specialist tool(s), combine their outputs "
-            "into a clear final answer, or answer simple greetings directly.\n\n"
+            "Delegate tasks to the appropriate specialist tool(s), synthesize their results "
+            "into a clear response, or answer simple requests directly.\n\n"
             f"Available specialists:\n{routing_lines or '(none registered)'}"
         )
 
         scoped_session_id = f"{user_id}:{session_id}"
         session_manager = create_session_manager(scoped_session_id, self.storage)
-        memory_manager = build_memory_manager(
-            [user_memory_store],
-            enable_search_tool=True,
-            enable_injection=True,
-            max_entries=self.settings.rag_top_k,
-        )
-        tracer_plugin = AgentLoopTracerPlugin(
+        plugins: list[Plugin] = [
+            AgentLoopTracerPlugin(
+                agent_name="main_orchestrator",
+                default_working_memory=wm,
+            )
+        ]
+        decision_plugin = create_decision_loop_plugin(
+            self.settings,
+            self.decision_model,
             agent_name="main_orchestrator",
-            default_working_memory=wm,
+            working_memory=wm,
         )
+        if decision_plugin is not None:
+            plugins.append(decision_plugin)
 
         orchestrator = Agent(
             name="main_orchestrator",
-            model=self.model_factory.build(role="orchestrator"),
+            model=self.model_factory.build(
+                role="orchestrator",
+                decision_model=self.decision_model,
+            ),
             system_prompt=system_prompt,
             tools=[*specialist_tools, read_working_memory, write_working_memory],
             storage=self.storage,
             session_manager=session_manager,
-            memory_manager=memory_manager,
-            plugins=[tracer_plugin],
+            memory_manager=user_memory_manager,
+            plugins=plugins,
             hooks=[
                 ToolQuotaHook(
                     agent_name="main_orchestrator",

@@ -1,76 +1,69 @@
-# Multi-Agent Setup (Strands Agents SDK)
+# Strands Multi-Agent Template (AWS & GCP)
 
-A clean, production-oriented, cloud-portable **multi-agent architecture** built on the **Strands Agents SDK** (`strands-agents`), designed to teach the internals of the **Agent Loop** while scaling smoothly to high concurrent user loads on **AWS**, **GCP**, or any **Docker** environment.
-
-## Key Capabilities
-
-- **1 Main Orchestrator + 2 Pluggable Subagents** (`knowledge_specialist` for RAG/docs, `operations_specialist` for operational DB telemetry), extensible via `SubagentRegistry` with zero edits to the orchestrator.
-- **Full Agent Loop Observability & Control**:
-  - Hooks (`AgentLoopTracerPlugin` + `ToolQuotaHook`) covering `BeforeInvocationEvent`, `MessageAddedEvent`, `BeforeModelCallEvent`, `AfterModelCallEvent`, `BeforeToolsEvent`, `BeforeToolCallEvent`, `AfterToolCallEvent`, `AfterToolsEvent`, and `AfterInvocationEvent`.
-  - Middleware on `InvokeModelStage.Input` (immutable `context.replace()`) and `ExecuteToolStage` (per-tool latency timing).
-- **3 Pluggable Memory & Storage Tiers**:
-  1. **Shared In-Session Working Memory** (`invocation_state["working_memory"]`) shared between Main Agent and Subagents.
-  2. **Session & State Persistence** (`SnapshotSessionManager` over `InMemoryStorage`, `LocalFileStorage`, `S3Storage`, or custom `SqliteDocumentStorage` implementing Strands' 4-method `Storage` protocol).
-  3. **Long-Term Memory & RAG** (`VectorKnowledgeStore` + `ScopedUserMemoryStore`) supporting `tool` (Agentic RAG), `inject` (`ContextInjector`), and `hybrid` modes.
-- **Cloud-Portable Model Factory**: Switch seamlessly between `scripted` (offline deterministic Strands `StreamEvent` model), `bedrock` (AWS Bedrock), `vertex` (GCP Vertex AI), and `gemini`, with optional `ModelRouter` fallback.
-- **Strands MCP Ready**: Includes `.mcp.json` and `MCPClient` integration for `strands-agents-mcp-server`.
+A clean, production-ready **Strands Agents SDK** project template for building scalable multi-agent systems with **1 Main Orchestrator + N Pluggable Subagents**, **Hooks & Middleware**, **Decision Models (Pre-Model & Post-Tools Gates)**, **DynamoDB / Firestore / S3 session persistence**, and **Bedrock Knowledge Bases / Vertex AI RAG Engine** integration.
 
 ## Quickstart
 
 ```bash
-# Install dependencies (Python 3.12 + uv)
+# Install core + AWS + GCP + dev dependencies
 uv sync --all-extras
 
-# 1. Run the interactive 2-turn walkthrough (dual-agent delegation, RAG, DB, SQLite session restore, 3rd subagent registration)
-uv run multi-agent-demo
+# Configure provider & cloud backend variables
+cp .env.example .env
 
-# 2. Run a 50-request concurrency benchmark
-uv run multi-agent-demo --benchmark 50
+# Run unit & concurrency tests (uses generic test stubs in tests/conftest.py; no live keys needed)
+uv run pytest -v
 
-# 3. Verify Strands MCP client integration (discovers search_docs, fetch_doc, find_integrations)
-uv run multi-agent-demo --verify-strands-mcp
-
-# 4. Run the FastAPI HTTP service locally
-uv run uvicorn multi_agent_setup.api.app:create_app --factory --reload --port 8080
+# Start the HTTP service
+uv run uvicorn multi_agent_setup.api.app:create_app --factory --host 0.0.0.0 --port 8080
 ```
 
-## Project Layout
+## Cloud & Decision Model Matrix (`MAS_*` Environment Variables)
+
+| Layer | AWS | GCP | In-Memory / Generic |
+|---|---|---|---|
+| **Models** | `MAS_MODEL_PROVIDER=bedrock` | `MAS_MODEL_PROVIDER=vertex` | `MAS_MODEL_PROVIDER=gemini` |
+| **Decision Models** | `MAS_DECISION_PROVIDER=llm` or `sagemaker` | `MAS_DECISION_PROVIDER=gemini_decision` (`gemini-decision-1`) | `decisions_api` / `typesafe` / `none` |
+| **Session Storage** | `MAS_STORAGE_BACKEND=dynamodb` (`DynamoDBStorage`) or `s3` | `MAS_STORAGE_BACKEND=firestore` (`FirestoreStorage`) | `MAS_STORAGE_BACKEND=memory` (`InMemoryStorage`) |
+| **RAG / Knowledge** | `MAS_MEMORY_BACKEND=bedrock_kb` or `dynamodb` | `MAS_MEMORY_BACKEND=vertex_rag` | `MAS_MEMORY_BACKEND=storage` or `none` |
+| **User Memory** | `MAS_USER_MEMORY_BACKEND=dynamodb` | `MAS_USER_MEMORY_BACKEND=storage` | `MAS_USER_MEMORY_BACKEND=none` |
+
+## Starting a New Project from This Template
+
+1. **Rename package**: Rename `src/multi_agent_setup` and update `pyproject.toml`.
+2. **Add domain tools / MCP servers**: Add `@tool` functions or configure `MAS_MCP_SERVER_URLS` in `src/<pkg>/agents/specialists/task_agent.py`, and add new specialist files registered in `create_default_registry()`.
+3. **Configure cloud & decision gates**: Set `MAS_MODEL_PROVIDER`, `MAS_STORAGE_BACKEND`, `MAS_MEMORY_BACKEND`, and optionally `MAS_DECISION_PROVIDER` (`gemini_decision`, `llm`, `decisions_api`, `typesafe`, `sagemaker`) with `MAS_ENABLE_BEFORE_MODEL_DECISION` / `MAS_ENABLE_AFTER_TOOLS_DECISION`.
+
+## Repository Structure
 
 ```text
 src/multi_agent_setup/
-├── config.py                 # MAS_* environment settings (Local / AWS / GCP)
-├── cli.py                    # Educational walkthrough, benchmark, MCP check
-├── api/app.py                # FastAPI ASGI service (/v1/chat, /v1/agents, /healthz)
+├── config.py                      # MAS_* environment settings
+├── api/app.py                     # FastAPI ASGI service (/v1/chat, /v1/agents, /healthz)
 ├── loop/
-│   ├── working_memory.py     # Shared In-Session Working Memory & TraceEntry board
-│   ├── hooks.py              # AgentLoopTracerPlugin (9 events) & ToolQuotaHook
-│   └── middleware.py         # InvokeModelStage.Input & ExecuteToolStage Wrap
-├── models/
-│   ├── scripted.py           # Deterministic Strands Model yielding real StreamEvents
-│   └── factory.py            # Bedrock / Vertex AI / Gemini / Scripted + ModelRouter
-├── persistence/
-│   ├── sqlite_storage.py     # Custom 4-method Strands Storage backend (WAL mode)
-│   ├── domain_db.py          # Pluggable DomainRepository (SQLite / InMemory)
-│   └── factory.py            # Storage, SnapshotSessionManager & repo builders
-├── rag/
-│   ├── store.py              # VectorKnowledgeStore (RAG) & ScopedUserMemoryStore
-│   └── wiring.py             # Agentic RAG tool, ContextInjector, and MemoryManager
-├── mcp_integration/
-│   └── strands_mcp.py        # Managed Strands MCPClient -> strands-agents-mcp-server
+│   ├── hooks.py                   # AgentLoopTracerPlugin (9 events) & ToolQuotaHook
+│   ├── middleware.py              # Non-mutating InvokeModelStage & ExecuteToolStage telemetry
+│   └── working_memory.py          # Request-scoped SharedWorkingMemory & TraceEntry
+├── decisions/
+│   ├── gemini_decision.py         # Google gemini-decision-1 adapter for Strands DecisionModel
+│   ├── plugin.py                  # DecisionLoopPlugin (BeforeModelCallEvent & AfterToolsEvent gates)
+│   └── factory.py                 # Gemini Decision, LLM, Decisions API, TypeSafe, SageMaker builders
+├── models/factory.py              # BedrockModel, GeminiModel, ModelRouter (Fallback / Classifier)
+├── storage/
+│   ├── firestore.py               # GCP Firestore implementation of Strands Storage
+│   └── factory.py                 # Memory, DynamoDBStorage, FirestoreStorage, S3Storage
+├── memory/
+│   ├── vertex_rag.py              # GCP Vertex AI RAG Engine MemoryStore
+│   └── factory.py                 # Strands MemoryManager (Bedrock KB, Vertex RAG, DynamoDB, File)
+├── tools/mcp.py                   # Generic HTTP & stdio MCPClient helpers
 └── agents/
-    ├── registry.py           # SubagentSpec & SubagentRegistry (add/remove at runtime)
-    ├── orchestrator.py       # AgentSystemFactory (per-request isolated agents)
+    ├── registry.py                # SubagentSpec & SubagentRegistry (add/remove specialists)
+    ├── orchestrator.py            # AgentSystemFactory (isolated per-request Agents)
     └── specialists/
-        ├── knowledge_specialist.py
-        └── operations_specialist.py
+        ├── retrieval_agent.py     # RAG / Memory retrieval specialist skeleton
+        └── task_agent.py          # Domain tool & MCP execution specialist skeleton
 ```
 
-See [docs/ARCHITECTURE.md](file:///home/antigravity/flehn/multi-agent-setup/docs/ARCHITECTURE.md) for the deep dive mapping your architecture diagram to Strands constructs, database/RAG pluggability, and AWS/GCP load-testing patterns.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the Agent Loop, Decision Models, Memory/RAG, and AWS/GCP scaling guide.
 
-## Testing & Quality Checks
-
-```bash
-uv run ruff check src tests
-uv run mypy src tests
-uv run pytest -v
-```
+See [SKILLS.md](SKILLS.md) for Strands capabilities not yet used here (sandbox, vended tools & plugins, Swarm/Graph, self-improving agents, Stash, and Evals optimization) and where each plugs into this template.

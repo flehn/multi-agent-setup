@@ -1,16 +1,22 @@
-"""Cloud-agnostic model factory supporting Scripted, AWS Bedrock, GCP Vertex AI, and Gemini."""
+"""Cloud-agnostic model factory supporting AWS Bedrock, GCP Vertex AI, Gemini, and ModelRouter."""
 
 from __future__ import annotations
 
 import os
 from typing import Literal
 
+from strands.decisions import DecisionModel
 from strands.models import BedrockModel, Model
 from strands.models.gemini import GeminiModel
-from strands.models.routing import ModelRouter, RoutingCandidate
+from strands.models.routing import (
+    ClassifierStrategy,
+    FallbackStrategy,
+    ModelRouter,
+    RoutingCandidate,
+    RoutingStrategy,
+)
 
 from multi_agent_setup.config import Settings
-from multi_agent_setup.models.scripted import ScriptedLoopModel
 
 
 class ModelProviderFactory:
@@ -19,56 +25,15 @@ class ModelProviderFactory:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
 
-    def build(
-        self,
-        role: Literal["orchestrator", "specialist"] = "orchestrator",
-    ) -> Model | ModelRouter:
-        """Create the configured Model or ModelRouter for the requested agent role."""
-        model_id = (
-            self.settings.orchestrator_model_id
-            if role == "orchestrator"
-            else self.settings.subagent_model_id
-        )
-        primary = self._build_single(model_id=model_id, role=role)
-
-        if self.settings.fallback_model_id:
-            fallback = self._build_single(model_id=self.settings.fallback_model_id, role=role)
-            return ModelRouter(
-                models=[
-                    RoutingCandidate(
-                        model=primary,
-                        name="primary",
-                        description=f"Primary {self.settings.model_provider} model ({model_id})",
-                    ),
-                    RoutingCandidate(
-                        model=fallback,
-                        name="fallback",
-                        description=f"Fallback model ({self.settings.fallback_model_id})",
-                    ),
-                ]
-            )
-        return primary
-
-    def _build_single(
-        self,
-        *,
-        model_id: str,
-        role: Literal["orchestrator", "specialist"],
-    ) -> Model:
+    def build_by_id(self, model_id: str, *, temperature: float = 0.0) -> Model:
+        """Build a single stateless Model instance for an explicit model_id."""
         provider = self.settings.model_provider
-
-        if provider == "scripted":
-            return ScriptedLoopModel(
-                model_id=model_id,
-                role=role,
-                latency_ms=self.settings.scripted_latency_ms,
-            )
 
         if provider == "bedrock":
             return BedrockModel(
                 model_id=model_id,
                 region_name=self.settings.aws_region,
-                temperature=0.2 if role == "orchestrator" else 0.1,
+                temperature=temperature,
             )
 
         if provider == "vertex":
@@ -85,7 +50,7 @@ class ModelProviderFactory:
                     "location": self.settings.gcp_location,
                 },
                 model_id=model_id,
-                params={"temperature": 0.2 if role == "orchestrator" else 0.1},
+                params={"temperature": temperature},
             )
 
         if provider == "gemini":
@@ -98,7 +63,46 @@ class ModelProviderFactory:
             return GeminiModel(
                 client_args={"api_key": api_key},
                 model_id=model_id,
-                params={"temperature": 0.2 if role == "orchestrator" else 0.1},
+                params={"temperature": temperature},
             )
 
         raise ValueError(f"Unsupported model_provider: {provider}")
+
+    def build(
+        self,
+        role: Literal["orchestrator", "specialist"] = "orchestrator",
+        *,
+        decision_model: DecisionModel | None = None,
+    ) -> Model | ModelRouter:
+        """Create the configured Model or ModelRouter for the requested agent role."""
+        model_id = (
+            self.settings.orchestrator_model_id
+            if role == "orchestrator"
+            else self.settings.subagent_model_id
+        )
+        temperature = 0.2 if role == "orchestrator" else 0.1
+        primary = self.build_by_id(model_id, temperature=temperature)
+
+        if self.settings.fallback_model_id:
+            fallback = self.build_by_id(self.settings.fallback_model_id, temperature=temperature)
+            strategy: RoutingStrategy = (
+                ClassifierStrategy(decision_model)
+                if self.settings.model_routing_strategy == "decision" and decision_model is not None
+                else FallbackStrategy()
+            )
+            return ModelRouter(
+                models=[
+                    RoutingCandidate(
+                        model=primary,
+                        name="primary",
+                        description=f"Primary {self.settings.model_provider} model ({model_id})",
+                    ),
+                    RoutingCandidate(
+                        model=fallback,
+                        name="fallback",
+                        description=f"Fallback model ({self.settings.fallback_model_id})",
+                    ),
+                ],
+                strategy=strategy,
+            )
+        return primary

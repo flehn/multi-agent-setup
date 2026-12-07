@@ -20,7 +20,7 @@ class TraceEntry:
 
     timestamp_ms: float
     agent_name: str
-    layer: Literal["hook", "middleware", "tool"]
+    layer: Literal["hook", "middleware", "tool", "decision"]
     event_name: str
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -70,15 +70,10 @@ class SharedWorkingMemory:
                 for k, v in self._data.items()
             }
 
-    def values_dict(self) -> dict[str, Any]:
-        """Return a shallow key -> value dictionary of stored data."""
-        with self._lock:
-            return {k: copy.deepcopy(v) for k, v in self._data.items()}
-
     def record_trace(
         self,
         agent_name: str,
-        layer: Literal["hook", "middleware", "tool"],
+        layer: Literal["hook", "middleware", "tool", "decision"],
         event_name: str,
         **details: Any,
     ) -> None:
